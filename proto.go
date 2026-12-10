@@ -1,8 +1,10 @@
 package main
 
 import (
+	"bufio"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"net"
 	"os"
 	"regexp"
@@ -11,25 +13,59 @@ import (
 	"unicode"
 )
 
-// Wire protocol (one line per frame, shared with the bash client):
+// Wire protocol, one line per frame.
 //
-//	HELLO fifochat/1 <age X25519 public key>
+// Relay -> client:
+//
+//	SRV welcome <your id> [<id of each person already present> ...]
+//	SRV join <id>            someone new connected
+//	SRV left <id>            someone disconnected
+//	SRV full                 the room is at its limit
+//	FROM <id> <frame>        a frame another client addressed to you
+//
+// Client -> relay:
+//
+//	TO <id>[,<id>...] <frame>
+//	ALL <frame>
+//
+// Frames between clients (the relay never looks inside them):
+//
+//	HELLO fifochat/2 <age X25519 public key>
 //	READY
 //	NICK <base64 age ciphertext>
 //	MSG  <base64 age ciphertext>
 //	BYE
-//	SRV full | SRV left           (sent by the relay)
 const (
-	protoVersion = "fifochat/1"
+	protoVersion = "fifochat/2"
 	defaultPort  = 7777
-	maxLine      = 1 << 20 // longest frame accepted from the network
+	defaultMax   = 16
+	maxLine      = 1 << 20 // longest line accepted from the network
 	maxPlain     = 16 << 10
 )
 
 var (
 	pubKeyRe = regexp.MustCompile(`^age1[02-9ac-hj-np-z]{58}$`)
 	b64Re    = regexp.MustCompile(`^[A-Za-z0-9+/]+=*$`)
+	idRe     = regexp.MustCompile(`^[0-9]{1,9}$`)
 )
+
+// readLine reads one newline-terminated line, refusing lines over maxLine.
+func readLine(r *bufio.Reader) (string, error) {
+	var line []byte
+	for {
+		chunk, isPrefix, err := r.ReadLine()
+		if err != nil {
+			return "", err
+		}
+		line = append(line, chunk...)
+		if len(line) > maxLine {
+			return "", errors.New("line too long")
+		}
+		if !isPrefix {
+			return strings.TrimRight(string(line), "\r"), nil
+		}
+	}
+}
 
 // sanitize removes control and bidi-override characters so a peer cannot
 // inject terminal escape sequences or visually reorder text.

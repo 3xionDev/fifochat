@@ -1,23 +1,22 @@
 # fifochat
 
-An ephemeral, end-to-end encrypted terminal chat for two people. It has a
+An ephemeral, end-to-end encrypted group chat for the terminal. It has a
 full-screen TUI. The relay runs in the background of the same window, so you
 can start and stop it without leaving the chat. Messages travel through named
 pipes (FIFOs) behind a TCP port and are encrypted with [age](https://age-encryption.org).
 
 ```
- fifochat  ● encrypted with bob                                   relay on :7777
-╭──────────────────────────────────────────────────╮╭────────────────────────────╮
-│ · keys exchanged: end-to-end encryption is on    ││ RELAY                      │
-│ · safety code 8033 e5ed af3c 2e42 5144: compare  ││ ● listening :7777          │
-│ it with your peer by voice or in person          ││ clients 2/2                │
-│ 02:53 alice hello bob                            ││                            │
-│ 02:53 bob hi alice! safety codes match?          ││ SAFETY CODE                │
-│                                                  ││ 8033 e5ed af3c 2e42 5144   │
-╰──────────────────────────────────────────────────╯╰────────────────────────────╯
-╭────────────────────────────────────────────────────────────────────────────────╮
-│› type a message, or /help                                                      │
-╰────────────────────────────────────────────────────────────────────────────────╯
+ fifochat  ● encrypted with bob, carol                              relay on :7795
+╭──────────────────────────────────────────────────────╮╭────────────────────────────╮
+│ · #3 is joining; exchanging keys with them           ││ PEOPLE (2)                 │
+│ · encrypted channel with #3 is up; safety code a8a8… ││ ● bob                      │
+│ · #3 is now carol                                    ││   f2de b2cd 05b8 0fc0 81de │
+│ 16:29 carol hello both of you                        ││ ● carol                    │
+│ 16:29 alice welcome carol                            ││   a8a8 eae0 9de5 a3b4 dd8a │
+╰──────────────────────────────────────────────────────╯╰────────────────────────────╯
+╭──────────────────────────────────────────────────────────────────────────────────╮
+│› type a message, or /help                                                        │
+╰──────────────────────────────────────────────────────────────────────────────────╯
 ```
 
 ## Build
@@ -39,70 +38,94 @@ relay in the background, joins it, and shows the IP your peer should use.
 ./fifochat -nick alice
 ```
 
-**Peer:**
+**Everyone else** (up to 16 people per room by default):
 
 ```bash
 ./fifochat -nick bob connect 192.168.1.20
 ```
 
-Shortcuts: `fifochat host [port]` opens the TUI already hosting.
-`fifochat serve [port]` runs only a relay, with no UI, for example on a
-separate machine.
+People can join and leave at any time. Shortcuts: `fifochat host [port]`
+opens the TUI already hosting. `fifochat serve [port]` runs only a relay,
+with no UI, for example on a separate machine. `-max N` sets how many
+people a relay you start lets in (2–64).
 
 | Key / command       | What it does |
 |---------------------|--------------|
 | `ctrl+r`            | Toggle hosting: start the relay and join it, or stop the relay |
 | `/host [port]`      | Start the relay (default port 7777) and join it |
 | `/serve [port]`     | Start only the relay, in the background |
-| `/stop`             | Stop the relay. This ends any chat on it and deletes its FIFOs |
+| `/stop`             | Stop the relay. This disconnects everyone and deletes its FIFOs |
 | `/connect host[:p]` | Join a relay |
 | `/leave`, `ctrl+x`  | Leave the current chat |
+| `/who`              | List the people in the room and their safety codes |
 | `/nick name`        | Change your name. Your name is sent encrypted |
-| `/fp`               | Show the safety code again |
+| `/fp`               | Show the safety code you share with each person |
 | `/clear`, `/help`   | Clear the screen, or list the commands |
 | `/quit`, `ctrl+c`   | Leave, stop the relay, and exit |
 | `pgup`/`pgdn`, `↑`/`↓` | Scroll the chat, or recall lines you sent |
 
-The relay keeps running between chats. When one pair finishes, the next pair
-can connect, until you stop it.
+The relay keeps running until you stop it. When the last person leaves a
+room, the room is deleted, and the next person to connect starts a new one.
 
 ## How it works
 
 ```
- client A ── TCP ──► relay slot a ──► FIFO "b" ──► relay slot b ── TCP ──► client B
-          ◄─────────────────────────  FIFO "a" ◄──────────────────
+             ┌──────────── relay ─────────────┐
+ alice  #1 ──┤  "TO 2,3 MSG …"  ──►  FIFO 2 ──┼──► bob    #2
+             │                  ──►  FIFO 3 ──┼──► carol  #3
+             └────────────────────────────────┘
 ```
 
-- **Relay:** for each chat it creates a private temp directory (in RAM where
-  possible) with two FIFOs, `a` and `b`. Each connection takes a slot.
-  Whatever a client sends is written into the other slot's FIFO, and whatever
-  is in a client's own FIFO is sent to it. A third person is told the chat is
-  full. When either person leaves, the other is told, both connections close,
-  and the FIFOs are deleted.
-- **Handshake:** every chat starts with a new age X25519 keypair that exists
-  only in memory.
-  `HELLO fifochat/1 <pubkey>` ⇄ `HELLO fifochat/1 <pubkey>`, then `READY` ⇄ `READY`.
-  You can only send a message after both sides hold both keys.
-- **Messages:** each message and nickname is encrypted with age to the
-  peer's key and sent as a base64 `MSG` or `NICK` line. The relay only
-  ever sees public keys and ciphertext.
+- **Relay:** the people connected to a relay form one room. The room is a
+  private temp directory (in RAM where possible) with one FIFO per member,
+  named after the ID the relay gives them. A client addresses each line to
+  some members (`TO 2,3 …`) or to everyone (`ALL …`). The relay writes the
+  line into those members' FIFOs as `FROM <sender> …`, and each member's FIFO
+  is sent to their socket. Someone who leaves has their FIFO deleted, and
+  the rest are told. When the room is full, newcomers are turned away.
+- **Handshake:** each person makes a new age X25519 keypair when they
+  connect. It exists only in memory. On joining, the relay tells you who is
+  already present, and **your client starts a key exchange with each of
+  them**: `HELLO fifochat/2 <pubkey>`, answered by their `HELLO`, then
+  `READY` both ways. People already in the room are told someone is joining
+  but **do not exchange keys again with each other**. Their existing pairs
+  and keys are left exactly as they were.
+- **Messages:** a message is encrypted with age once, to the keys of
+  everyone whose exchange with you has finished, and sent only to them.
+  Anyone still mid-exchange doesn't get it, and the app tells you so.
+  Nicknames are sent the same way. The relay only ever sees public keys and
+  ciphertext.
 - **Ephemeral:** messages are kept only on screen and in memory. They are
-  erased when the chat closes, along with the keys. Nothing is written to
-  disk except the FIFOs, which hold no content once read and are deleted.
+  erased when you leave the chat, along with your keys. Nothing is written
+  to disk except the FIFOs, which hold no content once read and are deleted.
 - Control and bidi-override characters in incoming text are stripped, so a
   peer cannot send terminal escape sequences or visually reorder text.
 
 ## Security notes
 
-- The relay passes the public keys between the two clients, so a malicious
-  relay could swap them (a man-in-the-middle attack). Both screens show a
-  **safety code**, a hash of the two keys. Compare it by voice or in person.
-  If the codes match, nobody is in the middle.
+- The relay passes the public keys between clients, so a malicious relay
+  could swap them (a man-in-the-middle attack). For each person in the
+  room, you see a **safety code**: a hash of your key and theirs. They see
+  the same code for you. Compare it by voice or in person. If it matches,
+  nobody is between you and that person. With several people, check each
+  person you care about.
+- age encrypts but doesn't prove who sent a message. Anyone who knows your
+  public key can encrypt to you, and that includes the relay, which forwards
+  every key. The sender ID on each message also comes from the relay. So a
+  malicious relay can't read the chat, but it could inject messages that
+  look like they come from someone in the room. The safety codes protect
+  against eavesdropping, not against injected messages.
 - The traffic is plain TCP. Anyone on the network can see when messages are
   sent and how big they are, but not what they say.
 
-## Bash client
+## Tests
 
-`contrib/fifochat.sh` is the original shell version. It needs `bash`, `age`,
-and `socat`/`ncat` for its relay. It speaks the same protocol, so it can chat
-with the TUI and use the TUI's relay, and the TUI can use its relay.
+```bash
+go test -race ./...
+```
+
+The tests run a real relay with several clients. They check that a newcomer
+exchanges keys with everyone present, that existing pairs are never
+renegotiated, that only people with a finished exchange receive messages,
+that a person's FIFO is deleted when they leave, that the room limit is
+enforced, and that stopping the relay deletes the room.

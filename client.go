@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -15,40 +17,77 @@ import (
 	"filippo.io/age"
 )
 
-// Client is one chat session. Its age identity exists only in memory and is
-// dropped when the session ends.
+// Client is one person's membership in a room. Its age identity is created
+// when it connects, exists only in memory, and is dropped when it leaves.
+//
+// Keys are exchanged pairwise. A newcomer sends HELLO to everyone already in
+// the room; each of them answers with its own HELLO and both sides confirm
+// with READY. People already in the room never exchange keys again with
+// each other because someone joined. A message is age-encrypted once, to
+// the keys of everyone whose exchange has finished, and sent only to them.
 type Client struct {
 	Addr string
 
-	nick string
-	id   *age.X25519Identity
-	peer *age.X25519Recipient
-	emit func(any)
+	nick  string
+	id    *age.X25519Identity
+	myKey string
+	emit  func(any)
 
 	mu      sync.Mutex
 	conn    net.Conn
-	secure  bool
+	myID    string
+	peers   map[string]*peer
+	joined  bool
 	closing bool
 	done    bool
+
+	wmu sync.Mutex // serializes writes to conn
+}
+
+type peer struct {
+	id        string
+	key       string
+	rcpt      *age.X25519Recipient
+	sentHello bool
+	sentReady bool
+	gotReady  bool
+	secure    bool
 }
 
 // Client events.
 type clientStateEvent struct {
-	c    *Client
-	text string
+	c     *Client
+	text  string
+	isErr bool
 }
-type clientSecureEvent struct {
+type clientJoinedEvent struct {
+	c      *Client
+	myID   string
+	others []string
+}
+type peerJoiningEvent struct {
+	c  *Client
+	id string
+}
+type peerSecureEvent struct {
 	c    *Client
+	id   string
 	code string
-}
-type peerMsgEvent struct {
-	c    *Client
-	text string
-	at   time.Time
 }
 type peerNickEvent struct {
 	c    *Client
+	id   string
 	nick string
+}
+type peerMsgEvent struct {
+	c    *Client
+	id   string
+	text string
+	at   time.Time
+}
+type peerLeftEvent struct {
+	c  *Client
+	id string
 }
 type clientClosedEvent struct {
 	c      *Client
@@ -61,7 +100,14 @@ func Dial(addr, nick string, emit func(any)) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	c := &Client{Addr: addr, nick: nick, id: id, emit: emit}
+	c := &Client{
+		Addr:  addr,
+		nick:  nick,
+		id:    id,
+		myKey: id.Recipient().String(),
+		emit:  emit,
+		peers: map[string]*peer{},
+	}
 	go c.run()
 	return c, nil
 }
@@ -79,7 +125,8 @@ func (c *Client) finish(reason string, isErr bool) {
 	if c.conn != nil {
 		c.conn.Close()
 	}
-	c.id, c.peer = nil, nil
+	c.id = nil
+	c.peers = map[string]*peer{}
 	c.mu.Unlock()
 	c.emit(clientClosedEvent{c: c, reason: reason, isErr: isErr})
 }
@@ -91,29 +138,15 @@ func (c *Client) writeLine(s string) error {
 	if conn == nil {
 		return errors.New("not connected")
 	}
+	c.wmu.Lock()
+	defer c.wmu.Unlock()
 	conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
 	_, err := io.WriteString(conn, s+"\n")
 	return err
 }
 
-func readFrame(r *bufio.Reader) (typ, body string, err error) {
-	var line []byte
-	for {
-		chunk, isPrefix, err := r.ReadLine()
-		if err != nil {
-			return "", "", err
-		}
-		line = append(line, chunk...)
-		if len(line) > maxLine {
-			return "", "", errors.New("frame too long")
-		}
-		if !isPrefix {
-			break
-		}
-	}
-	s := strings.TrimRight(string(line), "\r")
-	typ, body, _ = strings.Cut(s, " ")
-	return typ, body, nil
+func (c *Client) warn(f string, a ...any) {
+	c.emit(clientStateEvent{c: c, text: fmt.Sprintf(f, a...), isErr: true})
 }
 
 func (c *Client) run() {
@@ -131,127 +164,209 @@ func (c *Client) run() {
 		return
 	}
 	c.conn = conn
-	myKey := c.id.Recipient().String()
 	c.mu.Unlock()
 
-	c.emit(clientStateEvent{c: c, text: "connected to " + c.Addr + ", waiting for the other person"})
-	if err := c.writeLine("HELLO " + protoVersion + " " + myKey); err != nil {
-		c.finish("connection lost: "+shortErr(err), true)
+	br := bufio.NewReaderSize(conn, 64<<10)
+
+	// The relay greets us with our id and the people already present.
+	conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+	line, err := readLine(br)
+	if err != nil {
+		c.finish("no answer from "+c.Addr+"; is it a fifochat 2 relay?", true)
 		return
 	}
-
-	r := bufio.NewReaderSize(conn, 64<<10)
-
-	// Handshake: swap public keys, then confirm with READY in both directions.
-	var peerKey string
-	gotReady := false
-	for peerKey == "" || !gotReady {
-		typ, body, err := readFrame(r)
-		if err != nil {
-			c.finish("connection closed during the handshake", true)
-			return
-		}
-		switch typ {
-		case "":
-			continue
-		case "HELLO":
-			f := strings.Fields(body)
-			switch {
-			case len(f) != 2 || f[0] != protoVersion:
-				c.finish("the other side speaks a different protocol", true)
-				return
-			case !pubKeyRe.MatchString(f[1]):
-				c.finish("the other side sent an invalid public key", true)
-				return
-			case f[1] == myKey:
-				c.finish("the other side echoed our own key; aborting", true)
-				return
-			case peerKey != "":
-				c.finish("the other side sent a second key; aborting", true)
-				return
-			}
-			rcpt, err := age.ParseX25519Recipient(f[1])
-			if err != nil {
-				c.finish("could not parse the other side's key", true)
-				return
-			}
-			peerKey = f[1]
-			c.mu.Lock()
-			c.peer = rcpt
-			c.mu.Unlock()
-			c.emit(clientStateEvent{c: c, text: "received the other side's public key"})
-			if err := c.writeLine("READY"); err != nil {
-				c.finish("connection lost: "+shortErr(err), true)
-				return
-			}
-		case "READY":
-			if peerKey == "" {
-				c.finish("READY arrived before a key; aborting", true)
-				return
-			}
-			gotReady = true
-		case "SRV":
-			switch body {
-			case "full":
-				c.finish("that relay already has two people in it", true)
-			default:
-				c.finish("the other person left during the handshake", true)
-			}
-			return
-		case "BYE":
-			c.finish("the other person left during the handshake", true)
-			return
-		default:
-			c.finish("unexpected "+sanitize(typ)+" during the handshake", true)
-			return
+	conn.SetReadDeadline(time.Time{})
+	f := strings.Fields(line)
+	switch {
+	case len(f) == 2 && f[0] == "SRV" && f[1] == "full":
+		c.finish("that room is full", true)
+		return
+	case len(f) < 3 || f[0] != "SRV" || f[1] != "welcome" || !idRe.MatchString(f[2]):
+		c.finish(c.Addr+" is not a fifochat 2 relay", true)
+		return
+	}
+	var others []string
+	for _, id := range f[3:] {
+		if idRe.MatchString(id) && id != f[2] {
+			others = append(others, id)
 		}
 	}
 
 	c.mu.Lock()
-	c.secure = true
+	c.myID = f[2]
+	c.joined = true
+	for _, id := range others {
+		c.peers[id] = &peer{id: id, sentHello: true}
+	}
 	c.mu.Unlock()
-	c.emit(clientSecureEvent{c: c, code: safetyCode(myKey, peerKey)})
-	c.sendFrame("NICK", c.nick)
+	c.emit(clientJoinedEvent{c: c, myID: f[2], others: others})
+
+	// We are the newcomer: start a key exchange with everyone present.
+	for _, id := range others {
+		if err := c.writeLine("TO " + id + " HELLO " + protoVersion + " " + c.myKey); err != nil {
+			c.finish("connection lost: "+shortErr(err), true)
+			return
+		}
+	}
 
 	for {
-		typ, body, err := readFrame(r)
+		line, err := readLine(br)
 		if err != nil {
 			c.finish("connection closed", true)
 			return
 		}
-		switch typ {
-		case "MSG", "NICK":
-			text, err := c.decrypt(body)
-			if err != nil {
-				c.emit(clientStateEvent{c: c, text: "! dropped a message that would not decrypt"})
+		verb, rest, _ := strings.Cut(line, " ")
+		switch verb {
+		case "SRV":
+			what, id, _ := strings.Cut(rest, " ")
+			if !idRe.MatchString(id) || id == c.myID {
 				continue
 			}
-			if typ == "MSG" {
-				c.emit(peerMsgEvent{c: c, text: sanitize(text), at: time.Now()})
-			} else if n := cleanNick(text); n != "" {
-				c.emit(peerNickEvent{c: c, nick: n})
+			switch what {
+			case "join":
+				c.mu.Lock()
+				if c.peers[id] == nil {
+					c.peers[id] = &peer{id: id}
+				}
+				c.mu.Unlock()
+				c.emit(peerJoiningEvent{c: c, id: id})
+			case "left":
+				c.mu.Lock()
+				_, known := c.peers[id]
+				delete(c.peers, id)
+				c.mu.Unlock()
+				if known {
+					c.emit(peerLeftEvent{c: c, id: id})
+				}
 			}
-		case "BYE":
-			c.finish("the other person left the chat", false)
-			return
-		case "SRV":
-			if body == "left" {
-				c.finish("the other person disconnected", false)
-				return
+		case "FROM":
+			id, frame, _ := strings.Cut(rest, " ")
+			if idRe.MatchString(id) && id != c.myID {
+				if err := c.handleFrame(id, frame); err != nil {
+					c.finish("connection lost: "+shortErr(err), true)
+					return
+				}
 			}
 		}
 	}
 }
 
-func (c *Client) encrypt(text string) (string, error) {
+func (c *Client) handleFrame(id, frame string) error {
+	typ, body, _ := strings.Cut(frame, " ")
+
 	c.mu.Lock()
-	rcpt := c.peer
-	c.mu.Unlock()
-	if rcpt == nil {
-		return "", errors.New("no peer key yet")
+	p := c.peers[id]
+	if p == nil {
+		// Frames only come from members the relay announced; tolerate a
+		// missed announcement rather than drop the person.
+		p = &peer{id: id}
+		c.peers[id] = p
 	}
+	c.mu.Unlock()
+
+	switch typ {
+	case "HELLO":
+		f := strings.Fields(body)
+		switch {
+		case len(f) != 2 || f[0] != protoVersion:
+			c.warn("#%s speaks a different protocol; ignoring them", id)
+			return nil
+		case !pubKeyRe.MatchString(f[1]):
+			c.warn("#%s sent an invalid public key; ignoring them", id)
+			return nil
+		case f[1] == c.myKey:
+			c.warn("#%s sent back our own key; ignoring them", id)
+			return nil
+		}
+		rcpt, err := age.ParseX25519Recipient(f[1])
+		if err != nil {
+			c.warn("#%s sent a key that does not parse; ignoring them", id)
+			return nil
+		}
+		c.mu.Lock()
+		if p.key != "" {
+			changed := p.key != f[1]
+			c.mu.Unlock()
+			if changed {
+				c.warn("#%s tried to swap its key mid-chat; kept the original", id)
+			}
+			return nil
+		}
+		for _, o := range c.peers {
+			if o != p && o.key == f[1] {
+				c.mu.Unlock()
+				c.warn("#%s presented the key of #%s; ignoring them", id, o.id)
+				return nil
+			}
+		}
+		p.key, p.rcpt = f[1], rcpt
+		sendHello := !p.sentHello
+		p.sentHello, p.sentReady = true, true
+		c.mu.Unlock()
+
+		if sendHello { // they started the exchange: answer with our key
+			if err := c.writeLine("TO " + id + " HELLO " + protoVersion + " " + c.myKey); err != nil {
+				return err
+			}
+		}
+		if err := c.writeLine("TO " + id + " READY"); err != nil {
+			return err
+		}
+		return c.checkSecure(p)
+
+	case "READY":
+		c.mu.Lock()
+		if p.key == "" {
+			c.mu.Unlock()
+			return nil // READY before a key means nothing
+		}
+		p.gotReady = true
+		c.mu.Unlock()
+		return c.checkSecure(p)
+
+	case "MSG", "NICK":
+		c.mu.Lock()
+		ok := p.secure
+		c.mu.Unlock()
+		if !ok {
+			return nil
+		}
+		text, err := c.decrypt(body)
+		if err != nil {
+			c.warn("dropped a message from #%s that would not decrypt", id)
+			return nil
+		}
+		if typ == "MSG" {
+			c.emit(peerMsgEvent{c: c, id: id, text: sanitize(text), at: time.Now()})
+		} else if n := cleanNick(text); n != "" {
+			c.emit(peerNickEvent{c: c, id: id, nick: n})
+		}
+	}
+	return nil
+}
+
+// checkSecure finishes a pairwise exchange once both sides hold both keys.
+func (c *Client) checkSecure(p *peer) error {
+	c.mu.Lock()
+	if p.secure || p.key == "" || !p.sentReady || !p.gotReady || c.peers[p.id] != p {
+		c.mu.Unlock()
+		return nil
+	}
+	p.secure = true
+	rcpt, nick := p.rcpt, c.nick
+	c.mu.Unlock()
+
+	c.emit(peerSecureEvent{c: c, id: p.id, code: safetyCode(c.myKey, p.key)})
+	ct, err := encryptTo([]age.Recipient{rcpt}, nick)
+	if err != nil {
+		return nil
+	}
+	return c.writeLine("TO " + p.id + " NICK " + ct)
+}
+
+func encryptTo(rcpts []age.Recipient, text string) (string, error) {
 	var buf bytes.Buffer
-	w, err := age.Encrypt(&buf, rcpt)
+	w, err := age.Encrypt(&buf, rcpts...)
 	if err != nil {
 		return "", err
 	}
@@ -286,33 +401,62 @@ func (c *Client) decrypt(b64 string) (string, error) {
 	return string(out), err
 }
 
-func (c *Client) sendFrame(typ, text string) error {
-	ct, err := c.encrypt(text)
-	if err != nil {
-		return err
+// securePeers returns the ids (in order) and keys of everyone whose key
+// exchange is complete, and how many are still mid-exchange.
+func (c *Client) securePeers() (ids []string, rcpts []age.Recipient, pending int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var ps []*peer
+	for _, p := range c.peers {
+		if p.secure {
+			ps = append(ps, p)
+		} else {
+			pending++
+		}
 	}
-	return c.writeLine(typ + " " + ct)
+	sort.Slice(ps, func(i, j int) bool {
+		a, _ := strconv.Atoi(ps[i].id)
+		b, _ := strconv.Atoi(ps[j].id)
+		return a < b
+	})
+	for _, p := range ps {
+		ids = append(ids, p.id)
+		rcpts = append(rcpts, p.rcpt)
+	}
+	return ids, rcpts, pending
 }
 
-// Send encrypts a message to the peer.
-func (c *Client) Send(text string) error {
+var errNobody = errors.New("nobody to send to")
+
+// Send encrypts a message once to everyone with a finished key exchange and
+// sends it to them alone. It returns how many received it and how many were
+// skipped because their exchange is still running.
+func (c *Client) Send(kind, text string) (sent, pending int, err error) {
 	c.mu.Lock()
-	ok := c.secure && !c.done
+	ok := c.joined && !c.done
 	c.mu.Unlock()
 	if !ok {
-		return errors.New("not in an encrypted session yet")
+		return 0, 0, errors.New("not connected")
 	}
-	return c.sendFrame("MSG", text)
+	ids, rcpts, pending := c.securePeers()
+	if len(ids) == 0 {
+		return 0, pending, errNobody
+	}
+	ct, err := encryptTo(rcpts, text)
+	if err != nil {
+		return 0, pending, err
+	}
+	if err := c.writeLine("TO " + strings.Join(ids, ",") + " " + kind + " " + ct); err != nil {
+		return 0, pending, err
+	}
+	return len(ids), pending, nil
 }
 
 func (c *Client) SetNick(n string) {
 	c.mu.Lock()
 	c.nick = n
-	ok := c.secure && !c.done
 	c.mu.Unlock()
-	if ok {
-		c.sendFrame("NICK", n)
-	}
+	c.Send("NICK", n)
 }
 
 // Close says goodbye and hangs up. Safe to call more than once.
@@ -323,17 +467,15 @@ func (c *Client) Close() {
 		return
 	}
 	c.closing = true
-	conn, secure := c.conn, c.secure
+	conn, joined := c.conn, c.joined
 	c.mu.Unlock()
-	if conn != nil {
-		if secure {
-			c.writeLine("BYE")
-		}
-		conn.Close()
-	}
 	if conn == nil {
 		return // run() notices closing once the dial returns
 	}
+	if joined {
+		c.writeLine("ALL BYE")
+	}
+	conn.Close()
 }
 
 func shortErr(err error) string {
